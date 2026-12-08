@@ -21,9 +21,9 @@ from core.utils import (
     cookies_opts, player_client_opts, format_speed,
     record_download_meta, save_queue_state,
     get_disk_status, format_bytes, safe_filename,
-    is_audio_quality, format_seconds, get_residential_proxy_config,
-    get_download_proxy_config, has_cobalt_youtube_cookies,
-    has_cobalt_instagram_cookies
+    is_audio_quality, normalize_audio_params, format_seconds,
+    get_residential_proxy_config, get_download_proxy_config,
+    has_cobalt_youtube_cookies, has_cobalt_instagram_cookies
 )
 from core.plugin_manager import plugin_manager
 
@@ -1101,13 +1101,15 @@ def run_download_cobalt(job_id: str, url: str, quality: str, video_title: str = 
             "convertGif": True,
             "alwaysProxy": True,
         }
-        if is_audio_quality(quality):
+        is_audio = is_audio_quality(quality)
+        target_audio_ext = "mp3"
+        target_audio_bitrate = COBALT_AUDIO_BITRATES.get(quality, "320")
+        if is_audio:
             payload["downloadMode"] = "audio"
-            af = video_format.lower() if video_format and video_format.lower() in ("mp3", "ogg", "wav", "opus") else "mp3"
-            payload["audioFormat"] = af
-            bitrate = COBALT_AUDIO_BITRATES.get(quality, "320")
-            if bitrate:
-                payload["audioBitrate"] = bitrate
+            target_audio_ext = video_format.lower() if video_format and video_format.lower() in ("mp3", "ogg", "wav", "opus") else "mp3"
+            payload["audioFormat"] = target_audio_ext
+            if target_audio_bitrate:
+                payload["audioBitrate"] = target_audio_bitrate
             if platform == "TikTok":
                 payload["tiktokFullAudio"] = True
         else:
@@ -1131,7 +1133,8 @@ def run_download_cobalt(job_id: str, url: str, quality: str, video_title: str = 
         audio_stream_url = data.get("audio")
         out_path = None
         base_name = safe_filename(video_title) or "descarga"
-        ext = f".{video_format.lower() if video_format else 'mp4'}"
+        default_ext = f".{target_audio_ext}" if is_audio else f".{video_format.lower() if video_format else 'mp4'}"
+        ext = default_ext
 
         if status == "picker":
             items = data.get("picker") or []
@@ -1207,7 +1210,7 @@ def run_download_cobalt(job_id: str, url: str, quality: str, video_title: str = 
 
                 cd = r.headers.get("Content-Disposition", "")
                 base_name = safe_filename(video_title) or "descarga"
-                ext = CONTENT_TYPE_EXT.get((r.headers.get("Content-Type") or "").split(";")[0].strip(), f".{video_format.lower() if video_format else 'mp4'}")
+                ext = CONTENT_TYPE_EXT.get((r.headers.get("Content-Type") or "").split(";")[0].strip().lower(), default_ext)
                 if 'filename="' in cd:
                     orig_fn = cd.split('filename="')[1].split('"')[0]
                     if orig_fn:
@@ -1261,6 +1264,27 @@ def run_download_cobalt(job_id: str, url: str, quality: str, video_title: str = 
 
         if not out_path or not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
             raise RuntimeError("El archivo descargado por Cobalt está vacío (0 bytes).")
+
+        if is_audio and target_audio_ext == "mp3" and ext.lower() != ".mp3":
+            converted_path = os.path.join(job_dir, base_name + ".mp3")
+            br = f"{target_audio_bitrate}k" if target_audio_bitrate else "320k"
+            append_job_log(job_id, f"[*] [Cobalt v11] Convirtiendo pista ({ext}) a MP3 {br}...")
+            with JOBS_LOCK:
+                if job_id in JOBS:
+                    JOBS[job_id]["status"] = "processing"
+            proc = subprocess.run(
+                ["ffmpeg", "-y", "-i", out_path, "-vn", "-c:a", "libmp3lame", "-b:a", br, converted_path],
+                capture_output=True, text=True
+            )
+            if proc.returncode == 0 and os.path.exists(converted_path) and os.path.getsize(converted_path) > 0:
+                try:
+                    os.remove(out_path)
+                except OSError:
+                    pass
+                out_path = converted_path
+                ext = ".mp3"
+            else:
+                raise RuntimeError(f"Error al convertir a MP3 con FFmpeg: {(proc.stderr or '')[:200]}")
 
         final_name = base_name + ext
         final_path = os.path.join(DOWNLOAD_DIR, f"{job_id}_{final_name}")
@@ -1909,11 +1933,13 @@ def background_queue_worker():
             engine = job_copy.get("engine", "auto")
             url = job_copy.get("url")
             quality = job_copy.get("quality", "best")
+            format_type = job_copy.get("format_type", "")
             playlist_mode = job_copy.get("playlist", False)
             total_count = job_copy.get("total_count", 0)
             start_time = job_copy.get("start_time")
             end_time = job_copy.get("end_time")
             video_format = job_copy.get("video_format", "mp4")
+            quality, video_format = normalize_audio_params(quality, format_type, video_format)
             subtitles = job_copy.get("subtitles", "none")
             owner = job_copy.get("owner", "admin")
 

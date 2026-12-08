@@ -15,7 +15,7 @@ from core.utils import (
     validate_media_url, format_bytes, enqueue_job, load_downloads_meta,
     save_queue_state, cookies_opts, check_user_storage_quota,
     get_user_storage_used, format_seconds, parse_time_to_seconds,
-    safe_download_path
+    safe_download_path, normalize_audio_params
 )
 from core.downloader import (
     get_ytdlp_version, run_pip_update, restart_process_soon,
@@ -217,7 +217,9 @@ def download():
     data = request.get_json(force=True)
     raw_url = (data or {}).get("url", "").strip()
     quality = (data or {}).get("quality", "best")
+    format_type = (data or {}).get("format_type", "")
     video_format = (data or {}).get("video_format", "mp4")
+    quality, video_format = normalize_audio_params(quality, format_type, video_format)
     subtitles = (data or {}).get("subtitles", "none")
     playlist_mode = bool((data or {}).get("playlist", False))
     if not playlist_mode:
@@ -324,7 +326,9 @@ def playlist_download():
     items = data.get("items") or []
     playlist_url = data.get("playlist_url") or ""
     quality = data.get("quality", "best")
+    format_type = data.get("format_type", "")
     video_format = data.get("video_format", "mp4")
+    quality, video_format = normalize_audio_params(quality, format_type, video_format)
     subtitles = data.get("subtitles", "none")
     engine = data.get("engine", "auto")
     folder_name = data.get("folder_name") or "Playlist"
@@ -733,7 +737,9 @@ def batch_download():
 
 
     quality = data.get("quality", "best")
+    format_type = data.get("format_type", "")
     video_format = data.get("video_format", "mp4")
+    quality, video_format = normalize_audio_params(quality, format_type, video_format)
     subtitles = data.get("subtitles", "none")
     engine = data.get("engine", "auto")
     deezer_arl = data.get("deezer_arl", "").strip()

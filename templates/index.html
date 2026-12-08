@@ -7064,7 +7064,7 @@ function renderSearchResults(items) {
           <div class="search-actions">
             <button type="button" class="btn btn-secondary btn-sm" onclick="openSearchPreview(${idx})" style="font-size:0.75rem; padding:5px 9px;" title="Ver o escuchar muestra antes de descargar">👁️ Previa</button>
             ${isYt ? `<button type="button" class="btn btn-primary btn-sm" onclick="quickDownloadFromSearch('${safeUrl}', '720p', 'video')" style="font-size:0.75rem; padding:5px 9px;">🎬 Video</button>` : ''}
-            <button type="button" class="btn btn-secondary btn-sm" onclick="quickDownloadFromSearch('${safeUrl}', 'best', 'audio')" style="font-size:0.75rem; padding:5px 9px; ${!isYt ? 'background:linear-gradient(135deg, rgba(168,85,247,0.3), rgba(56,189,248,0.3)); border-color:var(--accent-blue);' : ''}">🎵 Audio</button>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="quickDownloadFromSearch('${safeUrl}', 'audio_320', 'audio')" style="font-size:0.75rem; padding:5px 9px; ${!isYt ? 'background:linear-gradient(135deg, rgba(168,85,247,0.3), rgba(56,189,248,0.3)); border-color:var(--accent-blue);' : ''}" title="Descargar Audio MP3 (320kbps)">🎵 Audio</button>
             <button type="button" class="btn btn-secondary btn-sm" onclick="customizeFromSearch('${safeUrl}')" style="font-size:0.72rem; padding:5px 8px; margin-left:auto;" title="Personalizar opciones en Modo Avanzado">⚙️</button>
           </div>
         </div>
@@ -7196,7 +7196,7 @@ function openSearchPreview(idx) {
   if (actionsEl) {
     actionsEl.innerHTML = `
       ${isYt ? `<button type="button" class="btn btn-primary btn-sm" onclick="quickDownloadFromSearch('${safeUrl}', '720p', 'video'); closeSearchPreview();" style="font-size:0.8rem; padding:6px 12px;">🎬 Descargar Video (720p)</button>` : ''}
-      <button type="button" class="btn ${isYt ? 'btn-secondary' : 'btn-primary'} btn-sm" onclick="quickDownloadFromSearch('${safeUrl}', 'best', 'audio'); closeSearchPreview();" style="font-size:0.8rem; padding:6px 12px;">🎵 Descargar Audio (MP3)</button>
+      <button type="button" class="btn ${isYt ? 'btn-secondary' : 'btn-primary'} btn-sm" onclick="quickDownloadFromSearch('${safeUrl}', 'audio_320', 'audio'); closeSearchPreview();" style="font-size:0.8rem; padding:6px 12px;">🎵 Descargar Audio (MP3 320k)</button>
       <button type="button" class="btn btn-secondary btn-sm" onclick="customizeFromSearch('${safeUrl}'); closeSearchPreview();" style="font-size:0.8rem; padding:6px 10px;" title="Personalizar opciones en Modo Avanzado">⚙️ Modo Avanzado</button>
       <button type="button" class="btn btn-secondary btn-sm" onclick="closeSearchPreview()" style="font-size:0.8rem; padding:6px 12px; margin-left:auto;">Cerrar</button>
     `;
@@ -7308,12 +7308,16 @@ window.addEventListener('keydown', (e) => {
 });
 
 async function quickDownloadFromSearch(url, quality, formatType) {
-  showToast('Encolando descarga directa...', 'info', 2000);
+  const isAudio = formatType === 'audio';
+  const resolvedQuality = (isAudio && (!quality || quality === 'best')) ? 'audio_320' : quality;
+  const resolvedFormat = isAudio ? 'mp3' : 'mp4';
+  showToast(isAudio ? 'Encolando audio MP3 (320kbps)...' : 'Encolando descarga directa...', 'info', 2000);
   try {
     const data = await safeApiPost('/api/download', {
       url: url,
-      quality: quality,
+      quality: resolvedQuality,
       format_type: formatType,
+      video_format: resolvedFormat,
       engine: 'auto',
       playlist: false
     });

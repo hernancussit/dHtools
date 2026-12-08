@@ -869,6 +869,18 @@ def is_audio_quality(quality: str) -> bool:
     )
 
 
+def normalize_audio_params(quality: str, format_type: str = "", video_format: str = "mp4") -> tuple[str, str]:
+    """Normaliza solicitudes con format_type='audio' a audio_320 y contenedor de audio apropiado."""
+    q = (quality or "best").strip()
+    ft = (format_type or "").strip().lower()
+    vf = (video_format or "mp4").strip().lower()
+    if ft == "audio" and not is_audio_quality(q):
+        q = "audio_320"
+    if is_audio_quality(q) and vf == "mp4":
+        vf = q if q in ("flac", "m4a", "opus", "wav") else "mp3"
+    return q, vf
+
+
 def parse_time_to_seconds(value):
     if value is None or value == "":
         return None

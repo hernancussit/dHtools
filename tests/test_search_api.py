@@ -195,6 +195,83 @@ class TestSearchApi(unittest.TestCase):
         self.assertIn('closeSearchPreview', html)
         self.assertIn('skipPreviewAudio', html)
         self.assertIn('seekPreviewAudio', html)
+        # Botones de Audio en buscador deben enviar audio_320 en lugar de best
+        self.assertIn("quickDownloadFromSearch('${safeUrl}', 'audio_320', 'audio')", html)
+        self.assertNotIn("quickDownloadFromSearch('${safeUrl}', 'best', 'audio')", html)
+
+    # ==================== 6. DESCARGA DE AUDIO MP3 320KBPS DESDE BUSCADOR ====================
+    def test_normalize_audio_params(self):
+        from core.utils import normalize_audio_params
+        self.assertEqual(normalize_audio_params("best", "audio", "mp4"), ("audio_320", "mp3"))
+        self.assertEqual(normalize_audio_params("audio_320", "", "mp4"), ("audio_320", "mp3"))
+        self.assertEqual(normalize_audio_params("flac", "audio", "mp4"), ("flac", "flac"))
+        self.assertEqual(normalize_audio_params("720p", "video", "mp4"), ("720p", "mp4"))
+
+    @patch("routes.api.enqueue_job")
+    @patch("routes.api.validate_media_url", return_value=True)
+    def test_api_download_audio_format_type_forces_mp3_320(self, mock_val, mock_enq):
+        self._login()
+        res = self.client.post("/api/download", json={
+            "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "quality": "best",
+            "format_type": "audio",
+            "playlist": False
+        })
+        self.assertEqual(res.status_code, 200)
+        self.assertTrue(mock_enq.called)
+        job_spec = mock_enq.call_args[0][1]
+        self.assertEqual(job_spec["quality"], "audio_320")
+        self.assertEqual(job_spec["video_format"], "mp3")
+
+    @patch("core.downloader.sync_to_cloud")
+    @patch("core.downloader.record_download_meta")
+    @patch("core.downloader.subprocess.run")
+    @patch("core.downloader.requests.get")
+    @patch("core.downloader.requests.post")
+    def test_cobalt_audio_320_transcodes_non_mp3_stream_to_mp3(self, mock_post, mock_get, mock_subproc, mock_meta, mock_sync):
+        import os
+        from core.downloader import run_download_cobalt, JOBS, JOBS_LOCK
+        from core.config import DOWNLOAD_DIR
+
+        job_id = "test_cobalt_mp3_320"
+        with JOBS_LOCK:
+            JOBS[job_id] = {"id": job_id, "status": "queued", "logs": []}
+
+        mock_post_resp = MagicMock()
+        mock_post_resp.json.return_value = {"status": "tunnel", "url": "https://cdn.example.com/audio.m4a"}
+        mock_post.return_value = mock_post_resp
+
+        mock_get_resp = MagicMock()
+        mock_get_resp.__enter__.return_value = mock_get_resp
+        mock_get_resp.headers = {"Content-Type": "audio/mp4", "Content-Length": "4"}
+        mock_get_resp.iter_content.return_value = [b"fake"]
+        mock_get.return_value = mock_get_resp
+
+        def fake_ffmpeg(cmd, **kwargs):
+            out_mp3 = cmd[-1]
+            with open(out_mp3, "wb") as f:
+                f.write(b"ID3fake_mp3_320")
+            m = MagicMock()
+            m.returncode = 0
+            return m
+
+        mock_subproc.side_effect = fake_ffmpeg
+
+        final_path = os.path.join(DOWNLOAD_DIR, f"{job_id}_Cancion_Test.mp3")
+        try:
+            run_download_cobalt(job_id, "https://soundcloud.com/artist/track", "audio_320", video_title="Cancion Test")
+            self.assertTrue(mock_subproc.called)
+            ffmpeg_cmd = mock_subproc.call_args[0][0]
+            self.assertIn("libmp3lame", ffmpeg_cmd)
+            self.assertIn("320k", ffmpeg_cmd)
+            with JOBS_LOCK:
+                self.assertEqual(JOBS[job_id]["status"], "finished")
+                self.assertTrue(JOBS[job_id]["filename"].endswith(".mp3"))
+        finally:
+            with JOBS_LOCK:
+                JOBS.pop(job_id, None)
+            if os.path.exists(final_path):
+                os.remove(final_path)
 
 
 if __name__ == "__main__":
