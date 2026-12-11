@@ -148,6 +148,12 @@ class TestBatchConcurrency(unittest.TestCase):
             self.assertEqual(len(data["queue"]), 1)
             self.assertEqual(data["total_queued"], 3)
 
+            res_ui = self.client.get("/")
+            self.assertEqual(res_ui.status_code, 200)
+            html_ui = res_ui.get_data(as_text=True)
+            self.assertIn('class="queue-active-row"', html_ui)
+            self.assertIn('id="queueActiveExtraList"', html_ui)
+
             res_cancel = self.client.post("/api/queue/cancel-all")
             self.assertEqual(res_cancel.status_code, 200)
             with JOBS_LOCK:
