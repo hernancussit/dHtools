@@ -179,8 +179,8 @@ def recent_downloads():
                 folder_name = (item_meta or {}).get("folder_name")
                 group_id = (item_meta or {}).get("group_id")
 
-                # If entry is an auto-generated whole-folder zip, skip duplicate display
-                if entry.startswith("folder_") and entry.endswith(".zip"):
+                # If entry is an auto-generated whole-folder or legacy batch zip, skip duplicate display
+                if entry.startswith(("folder_", "batch_")) and entry.endswith(".zip"):
                     continue
 
                 item_owner = (item_meta or {}).get("username")

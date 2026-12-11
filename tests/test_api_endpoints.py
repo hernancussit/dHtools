@@ -322,6 +322,152 @@ class TestApiEndpoints(unittest.TestCase):
         self.assertIn("details", data)
         self.assertIn("ram", data)
 
+    def test_batch_zip_delivery_toggle_present_in_ui(self):
+        """Verifica que la UI ofrezca la opción de empaquetar en ZIP en descargas por lote (Rápido y Avanzado)."""
+        with self.client.session_transaction() as sess:
+            sess["username"] = "admin"
+            sess["user_id"] = "admin"
+            sess["role"] = "admin"
+
+        res = self.client.get("/")
+        self.assertEqual(res.status_code, 200)
+        html = res.get_data(as_text=True)
+        self.assertIn('id="btnQuickBatchIndividual"', html)
+        self.assertIn('id="btnQuickBatchZip"', html)
+        self.assertIn('id="btnAdvBatchIndividual"', html)
+        self.assertIn('id="btnAdvBatchZip"', html)
+
+    @patch("routes.api.enqueue_job")
+    @patch("routes.api.validate_media_url", return_value=True)
+    def test_batch_download_optional_zip_delivery(self, mock_val, mock_enq):
+        """Verifica que /api/batch-download acepte delivery='zip' (opcional) o mantenga 'individual' por defecto."""
+        from core.state import BATCH_JOBS, BATCH_LOCK
+        with self.client.session_transaction() as sess:
+            sess["username"] = "admin"
+            sess["user_id"] = "admin"
+            sess["role"] = "admin"
+
+        # 1. Por defecto: individual
+        res_def = self.client.post("/api/batch-download", json={
+            "urls": "https://www.youtube.com/watch?v=dQw4w9WgXcQ\nhttps://www.youtube.com/watch?v=9bZkp7q19f0",
+            "quality": "audio_320"
+        })
+        self.assertEqual(res_def.status_code, 200)
+        d_def = res_def.get_json()
+        self.assertEqual(d_def["delivery"], "individual")
+
+        # 2. Opcional: zip
+        res_zip = self.client.post("/api/batch-download", json={
+            "urls": ["https://www.youtube.com/watch?v=dQw4w9WgXcQ", "https://www.youtube.com/watch?v=9bZkp7q19f0"],
+            "quality": "audio_320",
+            "delivery": "zip",
+            "folder_name": "Mi Lote ZIP"
+        })
+        self.assertEqual(res_zip.status_code, 200)
+        d_zip = res_zip.get_json()
+        self.assertEqual(d_zip["delivery"], "zip")
+        self.assertEqual(d_zip["folder_name"], "Mi Lote ZIP")
+        self.assertEqual(d_zip["total"], 2)
+
+        with BATCH_LOCK:
+            BATCH_JOBS.pop(d_def["batch_id"], None)
+            BATCH_JOBS.pop(d_zip["batch_id"], None)
+
+    @patch("core.downloader.record_download_meta")
+    def test_batch_status_autobuilds_zip_and_serves_download(self, mock_record_meta):
+        """Verifica empaquetado automático ZIP en lotes con delivery='zip', deduplicación de nombres y descarga."""
+        import os
+        import zipfile
+        import tempfile
+        import shutil
+        from core.config import DOWNLOAD_DIR
+        from core.state import JOBS, JOBS_LOCK, BATCH_JOBS, BATCH_LOCK
+        from core.utils import safe_filename
+
+        temp_dir = tempfile.mkdtemp()
+        batch_id = "batchzip1234567890abcdef"
+        jid1 = "job_batch_1"
+        jid2 = "job_batch_2"
+        jid3 = "job_batch_3"
+        f1 = os.path.join(temp_dir, "song.mp3")
+        f2_alt_dir = tempfile.mkdtemp()
+        f2 = os.path.join(f2_alt_dir, "song.mp3")
+        with open(f1, "wb") as fp:
+            fp.write(b"audio1")
+        with open(f2, "wb") as fp:
+            fp.write(b"audio2")
+
+        zip_expected = os.path.join(DOWNLOAD_DIR, f"bzip{batch_id[:16]}_{safe_filename('Lote Test ZIP')}.zip")
+
+        try:
+            with JOBS_LOCK:
+                JOBS[jid1] = {"status": "finished", "percent": 100, "filepath": f1, "filename": "song.mp3", "url": "u1", "owner": "tester"}
+                JOBS[jid2] = {"status": "finished", "percent": 100, "filepath": f2, "filename": "song.mp3", "url": "u2", "owner": "tester"}
+                JOBS[jid3] = {"status": "cancelled", "percent": 0, "url": "u3", "owner": "tester"}
+            with BATCH_LOCK:
+                BATCH_JOBS[batch_id] = {
+                    "batch_id": batch_id,
+                    "created_at": 1700000000.0,
+                    "job_ids": [jid1, jid2, jid3],
+                    "total_count": 3,
+                    "delivery": "zip",
+                    "folder_name": "Lote Test ZIP",
+                    "owner": "tester",
+                    "zip_status": "pending",
+                    "zip_filepath": None,
+                    "zip_filename": None,
+                    "zip_job_id": None,
+                }
+
+            # Usuario distinto no admin debe recibir 403
+            mock_users = {
+                "tester": {"role": "downloader", "status": "active"},
+                "other_user": {"role": "downloader", "status": "active"},
+            }
+            with patch("routes.auth.load_users", return_value=mock_users):
+                with self.client.session_transaction() as sess:
+                    sess["username"] = "other_user"
+                    sess["user_id"] = "other_user"
+                    sess["role"] = "downloader"
+                res_forbidden = self.client.get(f"/api/batch-status/{batch_id}")
+                self.assertEqual(res_forbidden.status_code, 403)
+
+                # Propietario recibe estado finalizado + ZIP construido automáticamente
+                with self.client.session_transaction() as sess:
+                    sess["username"] = "tester"
+                    sess["user_id"] = "tester"
+                    sess["role"] = "downloader"
+                res_st = self.client.get(f"/api/batch-status/{batch_id}")
+                self.assertEqual(res_st.status_code, 200)
+                st_data = res_st.get_json()
+                self.assertTrue(st_data["all_finished"])
+                self.assertEqual(st_data["finished_count"], 2)
+                self.assertTrue(st_data["zip_ready"])
+                self.assertEqual(st_data["zip_url"], f"/api/batch-download-zip/{batch_id}")
+                self.assertTrue(os.path.exists(zip_expected))
+                self.assertTrue(mock_record_meta.called)
+
+                with zipfile.ZipFile(zip_expected, "r") as zf:
+                    names = sorted(zf.namelist())
+                    self.assertEqual(names, ["song (2).mp3", "song.mp3"])
+
+                # Endpoint de descarga ZIP sirve el archivo generado
+                res_dl = self.client.get(f"/api/batch-download-zip/{batch_id}")
+                self.assertEqual(res_dl.status_code, 200)
+                self.assertEqual(res_dl.mimetype, "application/zip")
+                res_dl.close()
+        finally:
+            with JOBS_LOCK:
+                JOBS.pop(jid1, None)
+                JOBS.pop(jid2, None)
+                JOBS.pop(jid3, None)
+            with BATCH_LOCK:
+                BATCH_JOBS.pop(batch_id, None)
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            shutil.rmtree(f2_alt_dir, ignore_errors=True)
+            if os.path.exists(zip_expected):
+                os.remove(zip_expected)
+
 
 if __name__ == "__main__":
     unittest.main()

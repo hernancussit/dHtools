@@ -16,7 +16,7 @@ from core.config import (
     CLEANUP_AFTER_HOURS, PLAYER_CLIENTS_ENV
 )
 import core.state
-from core.state import JOBS, JOBS_LOCK, QUEUE_LIST, QUEUE_LOCK, ACTIVE_WORKER_JOB
+from core.state import JOBS, JOBS_LOCK, BATCH_JOBS, BATCH_LOCK, QUEUE_LIST, QUEUE_LOCK, ACTIVE_WORKER_JOB
 from core.utils import (
     cookies_opts, player_client_opts, format_speed,
     record_download_meta, save_queue_state,
@@ -1873,6 +1873,112 @@ def run_download_cascade(job_id: str, url: str, quality: str, playlist_mode: boo
             append_job_log(job_id, "[!] ERROR: Se agotaron todos los métodos de descarga disponibles.")
 
 
+def build_batch_zip(batch_id: str, force: bool = False):
+    """Empaqueta los archivos finalizados de un lote en un único archivo ZIP.
+
+    Si force=False, solo empaqueta automáticamente cuando delivery == 'zip' y todos los
+    trabajos del lote alcanzaron un estado terminal (finished, error o cancelled).
+    """
+    with BATCH_LOCK:
+        batch = BATCH_JOBS.get(batch_id)
+        if not batch:
+            return None
+        existing_path = batch.get("zip_filepath")
+        if existing_path and os.path.isfile(existing_path) and os.path.getsize(existing_path) > 0:
+            return {
+                "zip_path": existing_path,
+                "zip_filename": batch.get("zip_filename") or os.path.basename(existing_path),
+                "zip_job_id": batch.get("zip_job_id"),
+            }
+        delivery = batch.get("delivery", "individual")
+        if not force and delivery != "zip":
+            return None
+        if batch.get("zip_status") == "zipping":
+            return None
+        job_ids = list(batch.get("job_ids") or [])
+        folder_name = batch.get("folder_name") or f"Lote {batch_id[:8]}"
+        owner = batch.get("owner") or "admin"
+
+    files_to_zip = []
+    with JOBS_LOCK:
+        for jid in job_ids:
+            j = JOBS.get(jid)
+            if not j:
+                continue
+            st = j.get("status")
+            if not force and st not in ("finished", "error", "cancelled"):
+                return None
+            if st == "finished" and j.get("filepath") and os.path.exists(j["filepath"]):
+                files_to_zip.append((j["filepath"], j.get("filename") or os.path.basename(j["filepath"])))
+
+    if not files_to_zip:
+        with BATCH_LOCK:
+            if batch_id in BATCH_JOBS:
+                BATCH_JOBS[batch_id]["zip_status"] = "empty"
+        return None
+
+    with BATCH_LOCK:
+        batch = BATCH_JOBS.get(batch_id)
+        if not batch:
+            return None
+        existing_path = batch.get("zip_filepath")
+        if existing_path and os.path.isfile(existing_path) and os.path.getsize(existing_path) > 0:
+            return {
+                "zip_path": existing_path,
+                "zip_filename": batch.get("zip_filename") or os.path.basename(existing_path),
+                "zip_job_id": batch.get("zip_job_id"),
+            }
+        if batch.get("zip_status") == "zipping":
+            return None
+        batch["zip_status"] = "zipping"
+
+    os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+    zip_job_id = f"bzip{batch_id[:16]}"
+    safe_base = safe_filename(folder_name) or f"lote_{batch_id[:8]}"
+    zip_filename = f"{safe_base}.zip"
+    zip_path = os.path.join(DOWNLOAD_DIR, f"{zip_job_id}_{zip_filename}")
+    tmp_zip_path = zip_path + ".tmp"
+
+    try:
+        used_arcnames = {}
+        with zipfile.ZipFile(tmp_zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            for fpath, fname in files_to_zip:
+                if not os.path.exists(fpath):
+                    continue
+                arcname = fname
+                if arcname in used_arcnames:
+                    used_arcnames[arcname] += 1
+                    base, ext = os.path.splitext(fname)
+                    arcname = f"{base} ({used_arcnames[arcname]}){ext}"
+                else:
+                    used_arcnames[arcname] = 1
+                zf.write(fpath, arcname=arcname)
+
+        os.replace(tmp_zip_path, zip_path)
+        zip_size = os.path.getsize(zip_path) if os.path.exists(zip_path) else 0
+        record_download_meta(zip_job_id, zip_filename, owner, zip_size, folder_name=None, group_id=None)
+
+        with BATCH_LOCK:
+            if batch_id in BATCH_JOBS:
+                BATCH_JOBS[batch_id].update({
+                    "zip_status": "ready",
+                    "zip_filepath": zip_path,
+                    "zip_filename": zip_filename,
+                    "zip_job_id": zip_job_id,
+                })
+        return {"zip_path": zip_path, "zip_filename": zip_filename, "zip_job_id": zip_job_id}
+    except Exception:
+        if os.path.exists(tmp_zip_path):
+            try:
+                os.remove(tmp_zip_path)
+            except OSError:
+                pass
+        with BATCH_LOCK:
+            if batch_id in BATCH_JOBS and BATCH_JOBS[batch_id].get("zip_status") == "zipping":
+                BATCH_JOBS[batch_id]["zip_status"] = "error"
+        raise
+
+
 def background_queue_worker():
     global ACTIVE_WORKER_JOB
     while True:
@@ -1988,3 +2094,9 @@ def background_queue_worker():
             core.state.ACTIVE_WORKER_JOB = None
             ACTIVE_WORKER_JOB = None
             save_queue_state()
+            batch_id = job_copy.get("batch_id")
+            if batch_id:
+                try:
+                    build_batch_zip(batch_id)
+                except Exception as bz_err:
+                    print(f"[Batch ZIP Error] {bz_err}")

@@ -2390,7 +2390,13 @@
 
           <div id="quickBatchUrlWrap" style="display:none;">
             <textarea id="quickBatchUrlsInput" rows="4" style="width:100%; border-radius:8px; background:var(--bg-input); border:1px solid var(--border); color:var(--text); padding:10px; font-family:monospace; font-size:0.84rem; resize:vertical;" placeholder="Pegá tu lista de URLs (una por línea):&#10;https://youtube.com/watch?v=...&#10;https://open.spotify.com/track/...&#10;https://www.deezer.com/track/..."></textarea>
-            <div style="font-size:0.75rem; color:var(--muted); margin-top:4px;">El formato rápido seleccionado abajo se aplicará a todas las descargas del lote.</div>
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-top:8px;">
+              <div style="font-size:0.75rem; color:var(--muted);">El formato rápido seleccionado abajo se aplicará a todas las descargas del lote.</div>
+              <div class="playlist-delivery-toggle" title="Elegí si querés descargar archivos individuales o todo junto en un único .ZIP">
+                <button type="button" class="delivery-btn active" id="btnQuickBatchIndividual" data-delivery="individual">🚀 Archivos Individuales</button>
+                <button type="button" class="delivery-btn" id="btnQuickBatchZip" data-delivery="zip">📦 Todo junto en ZIP</button>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -2592,7 +2598,13 @@
 
           <div id="advBatchUrlWrap" style="display:none;">
             <textarea id="advBatchUrlsInput" rows="4" style="width:100%; border-radius:8px; background:var(--bg-input); border:1px solid var(--border); color:var(--text); padding:10px; font-family:monospace; font-size:0.84rem; resize:vertical;" placeholder="Pegá tu lista de URLs (una por línea):&#10;https://youtube.com/watch?v=...&#10;https://open.spotify.com/track/...&#10;https://www.deezer.com/track/..."></textarea>
-            <div style="font-size:0.75rem; color:var(--muted); margin-top:4px;">Los parámetros avanzados seleccionados abajo (calidad, contenedor, subtítulos y nube) se aplicarán a todas las descargas del lote.</div>
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-top:8px;">
+              <div style="font-size:0.75rem; color:var(--muted);">Los parámetros avanzados seleccionados abajo (calidad, contenedor, subtítulos y nube) se aplicarán a todas las descargas del lote.</div>
+              <div class="playlist-delivery-toggle" title="Elegí si querés descargar archivos individuales o todo junto en un único .ZIP">
+                <button type="button" class="delivery-btn active" id="btnAdvBatchIndividual" data-delivery="individual">🚀 Archivos Individuales</button>
+                <button type="button" class="delivery-btn" id="btnAdvBatchZip" data-delivery="zip">📦 Todo junto en ZIP</button>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -4572,6 +4584,8 @@ setupAccordion('advCloudHeader', 'advCloudBody', 'advCloudIcon');
 let quickPreset = '720p';
 let quickDelivery = 'zip';
 let advDelivery = 'zip';
+let quickBatchDelivery = 'individual';
+let advBatchDelivery = 'individual';
 let inspectedPlaylistItems = [];
 let lastRenderedLogCount = 0;
 
@@ -4664,6 +4678,28 @@ document.getElementById('btnAdvDeliveryIndividual')?.addEventListener('click', (
   advDelivery = 'individual';
   document.getElementById('btnAdvDeliveryIndividual').classList.add('active');
   document.getElementById('btnAdvDeliveryZip').classList.remove('active');
+});
+
+// Batch delivery toggles (Quick & Adv)
+document.getElementById('btnQuickBatchIndividual')?.addEventListener('click', () => {
+  quickBatchDelivery = 'individual';
+  document.getElementById('btnQuickBatchIndividual').classList.add('active');
+  document.getElementById('btnQuickBatchZip').classList.remove('active');
+});
+document.getElementById('btnQuickBatchZip')?.addEventListener('click', () => {
+  quickBatchDelivery = 'zip';
+  document.getElementById('btnQuickBatchZip').classList.add('active');
+  document.getElementById('btnQuickBatchIndividual').classList.remove('active');
+});
+document.getElementById('btnAdvBatchIndividual')?.addEventListener('click', () => {
+  advBatchDelivery = 'individual';
+  document.getElementById('btnAdvBatchIndividual').classList.add('active');
+  document.getElementById('btnAdvBatchZip').classList.remove('active');
+});
+document.getElementById('btnAdvBatchZip')?.addEventListener('click', () => {
+  advBatchDelivery = 'zip';
+  document.getElementById('btnAdvBatchZip').classList.add('active');
+  document.getElementById('btnAdvBatchIndividual').classList.remove('active');
 });
 
 // ==================== URL INSPECTION & PLAYLIST EXPLORERS ====================
@@ -4993,11 +5029,12 @@ document.getElementById('btnQuickDownload')?.addEventListener('click', async () 
         video_format: video_format,
         subtitles: 'none',
         engine: 'auto',
+        delivery: quickBatchDelivery,
         user_cloud_sync: userCloudCfg
       });
-      showToast(`¡Se agregaron ${data.total || 0} descargas a la cola en segundo plano!`, 'success');
+      showToast(`¡Se agregaron ${data.total || 0} descargas a la cola${quickBatchDelivery === 'zip' ? ' (se empaquetarán en ZIP)' : ''}!`, 'success');
       fetchQueueState();
-      pollBatchJob(data.batch_id, () => { btn.disabled = false; });
+      pollBatchJob(data.batch_id, () => { btn.disabled = false; }, quickBatchDelivery);
     } catch (e) {
       showToast(e.message, 'error');
       appendUserConsole(`[!] Error en lote: ${e.message}`);
@@ -5135,11 +5172,12 @@ document.getElementById('btnAdvDownload')?.addEventListener('click', async () =>
         subtitles,
         engine: advEngine,
         deezer_arl: deezerArl,
+        delivery: advBatchDelivery,
         user_cloud_sync: userCloudCfg
       });
-      showToast(`¡Se agregaron ${data.total || 0} descargas avanzadas a la cola!`, 'success');
+      showToast(`¡Se agregaron ${data.total || 0} descargas avanzadas a la cola${advBatchDelivery === 'zip' ? ' (se empaquetarán en ZIP)' : ''}!`, 'success');
       fetchQueueState();
-      pollBatchJob(data.batch_id, () => { btn.disabled = false; });
+      pollBatchJob(data.batch_id, () => { btn.disabled = false; }, advBatchDelivery);
     } catch (e) {
       showToast(e.message, 'error');
       appendUserConsole(`[!] Error en lote avanzado: ${e.message}`);
@@ -5340,34 +5378,60 @@ function pollSingleJob(jobId, onFinish) {
   }, 1000);
 }
 
-function pollBatchJob(batchId, onFinish) {
+let activeBatchInterval = null;
+
+function pollBatchJob(batchId, onFinish, deliveryMode = 'individual') {
   const card = document.getElementById('batchProgressCard');
   const list = document.getElementById('batchQueueList');
   const stats = document.getElementById('batchQueueStats');
   const btnZip = document.getElementById('btnBatchZipDownload');
   card.style.display = 'block';
+  btnZip.style.display = 'none';
+  btnZip.href = '#';
 
-  const interval = setInterval(async () => {
+  if (activeBatchInterval) clearInterval(activeBatchInterval);
+
+  activeBatchInterval = setInterval(async () => {
     try {
       const res = await fetch(`/api/batch-status/${batchId}`);
       const data = await res.json();
-      stats.textContent = `${data.completed_count || 0} de ${data.total_count || 0} completadas`;
+      const isZipMode = (data.delivery === 'zip' || deliveryMode === 'zip');
+      stats.textContent = `${data.completed_count || 0} de ${data.total_count || 0} completadas` + (isZipMode ? ' • 📦 Modo ZIP' : '');
 
       list.innerHTML = (data.jobs || []).map(j => `
         <div style="background:var(--bg-card); padding:8px 10px; border-radius:6px; font-size:0.8rem; display:flex; justify-content:space-between; align-items:center;">
           <span style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:70%;">${j.title || j.url}</span>
-          <span>${j.status === 'finished' ? '🟢 Listo' : (j.status === 'error' ? '🔴 Error' : '⏳ ' + (j.percent||0) + '%')}</span>
+          <span>${j.status === 'finished' ? '🟢 Listo' : (j.status === 'error' ? '🔴 Error' : (j.status === 'cancelled' ? '🚫 Cancelado' : '⏳ ' + (j.percent||0) + '%'))}</span>
         </div>
       `).join('');
 
       if (data.all_finished) {
-        clearInterval(interval);
+        clearInterval(activeBatchInterval);
+        activeBatchInterval = null;
         if (onFinish) onFinish();
-        btnZip.href = `/api/batch-download-zip/${batchId}`;
-        btnZip.style.display = 'inline-flex';
+        const finishedCount = data.finished_count ?? (data.jobs || []).filter(j => j.status === 'finished').length;
+        const zipUrl = data.zip_url || `/api/batch-download-zip/${batchId}`;
+        if (finishedCount > 0) {
+          btnZip.href = zipUrl;
+          if (data.zip_filename) {
+            btnZip.setAttribute('download', data.zip_filename);
+          } else {
+            btnZip.removeAttribute('download');
+          }
+          btnZip.style.display = 'inline-flex';
+          if (isZipMode) {
+            showToast('¡Lote completado y empaquetado en archivo ZIP!', 'success');
+            const autoLink = document.createElement('a');
+            autoLink.href = zipUrl;
+            autoLink.download = data.zip_filename || `lote_${batchId.slice(0, 8)}.zip`;
+            document.body.appendChild(autoLink);
+            autoLink.click();
+            document.body.removeChild(autoLink);
+          }
+        }
         window.dHNotifications?.notify({
           title: '📦 Lote de descargas completado',
-          body: `Se completaron ${data.completed_count || 0} de ${data.total_count || 0} descargas.`,
+          body: `Se completaron ${data.completed_count || 0} de ${data.total_count || 0} descargas${isZipMode ? ' (ZIP listo)' : ''}.`,
           url: '/#tab-downloads',
           tag: `batch-${batchId}`,
           category: 'downloads'
@@ -5376,7 +5440,8 @@ function pollBatchJob(batchId, onFinish) {
         fetchQueueState();
       }
     } catch (e) {
-      clearInterval(interval);
+      clearInterval(activeBatchInterval);
+      activeBatchInterval = null;
       if (onFinish) onFinish();
     }
   }, 1500);

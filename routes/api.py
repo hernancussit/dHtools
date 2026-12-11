@@ -21,7 +21,7 @@ from core.downloader import (
     get_ytdlp_version, run_pip_update, restart_process_soon,
     extract_with_fallback, normalize_url, detect_platform, is_playlist_url,
     get_deezer_info, get_spotify_info, strip_playlist_from_url, is_pure_playlist_url,
-    search_media
+    search_media, build_batch_zip
 )
 
 api_bp = Blueprint("api_bp", __name__)
@@ -744,12 +744,16 @@ def batch_download():
     engine = data.get("engine", "auto")
     deezer_arl = data.get("deezer_arl", "").strip()
     user_cloud_sync = data.get("user_cloud_sync")
+    delivery = (data.get("delivery") or "individual").strip().lower()
+    if delivery not in ("individual", "zip"):
+        delivery = "individual"
+    custom_folder = (data.get("folder_name") or "").strip()
 
     user = getattr(request, "current_user", {}) or {}
     owner = user.get("username", "admin")
 
     batch_id = uuid.uuid4().hex
-    batch_folder_name = f"Lote ({time.strftime('%Y-%m-%d %H:%M')})"
+    batch_folder_name = custom_folder or f"Lote ({time.strftime('%Y-%m-%d %H:%M')})"
     job_ids = []
 
     for raw_url in urls:
@@ -773,6 +777,7 @@ def batch_download():
             "engine": engine,
             "deezer_arl": deezer_arl,
             "batch_id": batch_id,
+            "batch_delivery": delivery,
             "folder_name": batch_folder_name,
             "group_id": batch_id,
             "owner": owner,
@@ -788,26 +793,55 @@ def batch_download():
             "created_at": time.time(),
             "job_ids": job_ids,
             "total_count": len(job_ids),
+            "delivery": delivery,
+            "folder_name": batch_folder_name,
+            "owner": owner,
+            "zip_status": "pending" if delivery == "zip" else None,
+            "zip_filepath": None,
+            "zip_filename": None,
+            "zip_job_id": None,
         }
 
-    return jsonify({"batch_id": batch_id, "job_ids": job_ids, "total": len(job_ids)})
+    return jsonify({
+        "batch_id": batch_id,
+        "job_ids": job_ids,
+        "total": len(job_ids),
+        "delivery": delivery,
+        "folder_name": batch_folder_name,
+    })
 
 
 @api_bp.route("/api/batch-status/<batch_id>")
 def batch_status(batch_id):
+    user = getattr(request, "current_user", {}) or {}
+    username = user.get("username", "admin")
+    is_admin = (user.get("role") == "admin")
+
     with BATCH_LOCK:
         batch = BATCH_JOBS.get(batch_id)
-    if not batch:
-        abort(404)
+        if not batch:
+            abort(404)
+        batch_owner = batch.get("owner")
+        if batch_owner and not is_admin and batch_owner != username:
+            return jsonify({"error": "No tenés permiso para acceder a este lote"}), 403
+        job_ids = list(batch.get("job_ids") or [])
+        delivery = batch.get("delivery", "individual")
+        folder_name = batch.get("folder_name") or f"Lote {batch_id[:8]}"
+        zip_status = batch.get("zip_status")
+        zip_filepath = batch.get("zip_filepath")
+        zip_filename = batch.get("zip_filename")
 
     jobs_summary = []
     completed_count = 0
+    finished_count = 0
     with JOBS_LOCK:
-        for jid in batch["job_ids"]:
+        for jid in job_ids:
             j = JOBS.get(jid, {})
             st = j.get("status", "unknown")
-            if st in ("finished", "error"):
+            if st in ("finished", "error", "cancelled"):
                 completed_count += 1
+            if st == "finished":
+                finished_count += 1
             jobs_summary.append({
                 "job_id": jid,
                 "url": j.get("url"),
@@ -819,42 +853,56 @@ def batch_status(batch_id):
                 "download_url": f"/api/files/{jid}" if st == "finished" else None,
             })
 
-    all_done = (completed_count == len(batch["job_ids"]))
+    all_done = (completed_count == len(job_ids))
+    if all_done and delivery == "zip" and finished_count > 0 and zip_status not in ("ready", "empty"):
+        try:
+            built = build_batch_zip(batch_id)
+            if built:
+                zip_filepath = built.get("zip_path")
+                zip_filename = built.get("zip_filename")
+                zip_status = "ready"
+        except Exception:
+            pass
+
+    zip_ready = bool(zip_filepath and os.path.exists(zip_filepath))
     return jsonify({
         "batch_id": batch_id,
-        "total_count": len(batch["job_ids"]),
+        "delivery": delivery,
+        "folder_name": folder_name,
+        "total_count": len(job_ids),
         "completed_count": completed_count,
+        "finished_count": finished_count,
         "all_finished": all_done,
+        "zip_ready": zip_ready,
+        "zip_status": zip_status,
+        "zip_filename": zip_filename,
+        "zip_url": f"/api/batch-download-zip/{batch_id}" if (zip_ready or (all_done and finished_count > 0)) else None,
         "jobs": jobs_summary,
     })
 
 
 @api_bp.route("/api/batch-download-zip/<batch_id>")
 def batch_download_zip(batch_id):
+    user = getattr(request, "current_user", {}) or {}
+    username = user.get("username", "admin")
+    is_admin = (user.get("role") == "admin")
+
     with BATCH_LOCK:
         batch = BATCH_JOBS.get(batch_id)
-    if not batch:
-        abort(404)
+        if not batch:
+            abort(404)
+        batch_owner = batch.get("owner")
+        if batch_owner and not is_admin and batch_owner != username:
+            return jsonify({"error": "No tenés permiso para descargar este lote"}), 403
 
-    files_to_zip = []
-    with JOBS_LOCK:
-        for jid in batch["job_ids"]:
-            j = JOBS.get(jid)
-            if j and j.get("status") == "finished" and j.get("filepath") and os.path.exists(j["filepath"]):
-                files_to_zip.append((j["filepath"], j.get("filename") or os.path.basename(j["filepath"])))
-
-    if not files_to_zip:
+    res = build_batch_zip(batch_id, force=True)
+    if not res or not os.path.exists(res["zip_path"]):
         return jsonify({"error": "No hay archivos terminados para empaquetar"}), 404
 
-    zip_path = os.path.join(DOWNLOAD_DIR, f"batch_{batch_id}.zip")
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        for fpath, fname in files_to_zip:
-            zf.write(fpath, arcname=fname)
-
     return send_file(
-        zip_path,
+        res["zip_path"],
         as_attachment=True,
-        download_name=f"lote_{batch_id[:8]}.zip",
+        download_name=res["zip_filename"],
         mimetype="application/zip",
     )
 
