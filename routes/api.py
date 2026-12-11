@@ -9,7 +9,7 @@ from flask import Blueprint, request, jsonify, send_file, abort
 from core.config import DOWNLOAD_DIR
 from core.state import (
     JOBS, JOBS_LOCK, BATCH_JOBS, BATCH_LOCK, QUEUE_LIST, QUEUE_LOCK,
-    ACTIVE_WORKER_JOB
+    ACTIVE_WORKER_JOB, ACTIVE_WORKER_JOBS
 )
 from core.utils import (
     validate_media_url, format_bytes, enqueue_job, load_downloads_meta,
@@ -518,21 +518,35 @@ def get_queue():
 
     with QUEUE_LOCK:
         q_ids = list(QUEUE_LIST)
+        active_ids = set(ACTIVE_WORKER_JOBS)
+        if ACTIVE_WORKER_JOB:
+            active_ids.add(ACTIVE_WORKER_JOB)
 
-    active_job = None
+    active_jobs = []
     queued_jobs = []
     completed_jobs = []
 
     with JOBS_LOCK:
-        if ACTIVE_WORKER_JOB and ACTIVE_WORKER_JOB in JOBS:
-            j = JOBS[ACTIVE_WORKER_JOB]
-            if j.get("status") in ("downloading", "processing", "zipping", "queued") and (is_admin or j.get("owner") == username):
-                active_job = dict(j)
-                active_job["job_id"] = ACTIVE_WORKER_JOB
+        for ajid in q_ids:
+            if ajid not in active_ids:
+                continue
+            j = JOBS.get(ajid)
+            if j and j.get("status") in ("downloading", "processing", "zipping", "queued") and (is_admin or j.get("owner") == username):
+                item = dict(j)
+                item["job_id"] = ajid
+                active_jobs.append(item)
 
+        for ajid in active_ids:
+            if ajid in q_ids:
+                continue
+            j = JOBS.get(ajid)
+            if j and j.get("status") in ("downloading", "processing", "zipping", "queued") and (is_admin or j.get("owner") == username):
+                item = dict(j)
+                item["job_id"] = ajid
+                active_jobs.append(item)
 
         for jid in q_ids:
-            if jid == ACTIVE_WORKER_JOB:
+            if jid in active_ids:
                 continue
             j = JOBS.get(jid)
             if j and (is_admin or j.get("owner") == username):
@@ -548,10 +562,11 @@ def get_queue():
                     completed_jobs.append(item)
 
     return jsonify({
-        "active": active_job,
+        "active": active_jobs[0] if active_jobs else None,
+        "active_jobs": active_jobs,
         "queue": queued_jobs,
         "completed": completed_jobs,
-        "total_queued": len(queued_jobs) + (1 if active_job else 0),
+        "total_queued": len(queued_jobs) + len(active_jobs),
     })
 
 
@@ -575,14 +590,26 @@ def move_queue_item():
     with QUEUE_LOCK:
         if job_id not in QUEUE_LIST:
             return jsonify({"error": "El trabajo no está en la cola pendiente"}), 400
-        
-        idx = QUEUE_LIST.index(job_id)
-        start_idx = 1 if (ACTIVE_WORKER_JOB and QUEUE_LIST and QUEUE_LIST[0] == ACTIVE_WORKER_JOB) else 0
+        active_ids = set(ACTIVE_WORKER_JOBS)
+        if ACTIVE_WORKER_JOB:
+            active_ids.add(ACTIVE_WORKER_JOB)
+        if job_id in active_ids:
+            return jsonify({"error": "El trabajo ya está en ejecución"}), 400
 
-        if direction == "up" and idx > start_idx:
-            QUEUE_LIST[idx], QUEUE_LIST[idx - 1] = QUEUE_LIST[idx - 1], QUEUE_LIST[idx]
+        idx = QUEUE_LIST.index(job_id)
+
+        if direction == "up" and idx > 0:
+            prev_idx = idx - 1
+            while prev_idx >= 0 and QUEUE_LIST[prev_idx] in active_ids:
+                prev_idx -= 1
+            if prev_idx >= 0:
+                QUEUE_LIST[idx], QUEUE_LIST[prev_idx] = QUEUE_LIST[prev_idx], QUEUE_LIST[idx]
         elif direction == "down" and idx < len(QUEUE_LIST) - 1:
-            QUEUE_LIST[idx], QUEUE_LIST[idx + 1] = QUEUE_LIST[idx + 1], QUEUE_LIST[idx]
+            next_idx = idx + 1
+            while next_idx < len(QUEUE_LIST) and QUEUE_LIST[next_idx] in active_ids:
+                next_idx += 1
+            if next_idx < len(QUEUE_LIST):
+                QUEUE_LIST[idx], QUEUE_LIST[next_idx] = QUEUE_LIST[next_idx], QUEUE_LIST[idx]
 
     save_queue_state()
     return jsonify({"success": True, "queue": QUEUE_LIST})
@@ -624,7 +651,11 @@ def cancel_all_queue():
     cancelled_count = 0
     with QUEUE_LOCK:
         q_ids = list(QUEUE_LIST)
+        active_ids = set(ACTIVE_WORKER_JOBS)
+        if ACTIVE_WORKER_JOB:
+            active_ids.add(ACTIVE_WORKER_JOB)
 
+    cancelled_ids = set()
     for jid in q_ids:
         with JOBS_LOCK:
             job = JOBS.get(jid)
@@ -634,14 +665,17 @@ def cancel_all_queue():
                 if "logs" not in job:
                     job["logs"] = []
                 job["logs"].append({"time": time.strftime("%H:%M:%S"), "text": "[!] Descarga cancelada por vaciado de cola."})
+                cancelled_ids.add(jid)
         with QUEUE_LOCK:
-            if jid in QUEUE_LIST:
+            if jid in QUEUE_LIST and jid in cancelled_ids:
                 QUEUE_LIST.remove(jid)
                 cancelled_count += 1
 
-    if ACTIVE_WORKER_JOB:
+    for act_id in active_ids:
+        if act_id in cancelled_ids:
+            continue
         with JOBS_LOCK:
-            act_job = JOBS.get(ACTIVE_WORKER_JOB)
+            act_job = JOBS.get(act_id)
             if act_job and (is_admin or act_job.get("owner") == username):
                 act_job["status"] = "cancelled"
                 act_job["finished_at"] = time.time()

@@ -2785,6 +2785,7 @@
             <button id="btnCancelActiveJob" class="btn btn-secondary btn-sm" style="color:var(--danger); padding:2px 8px; font-size:0.72rem;">✕ Detener</button>
           </div>
         </div>
+        <div id="queueActiveExtraList" style="display:none; flex-direction:column; gap:10px; margin-bottom:16px;"></div>
 
         <!-- PENDING QUEUE LIST -->
         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
@@ -5582,22 +5583,62 @@ function renderQueueState(data) {
     }
   });
 
-  // Active Job
+  // Active Job(s)
   const actCard = document.getElementById('queueActiveCard');
-  if (data.active) {
+  const actExtraList = document.getElementById('queueActiveExtraList');
+  const activeJobs = (data.active_jobs && data.active_jobs.length) ? data.active_jobs : (data.active ? [data.active] : []);
+  if (activeJobs.length > 0) {
+    const primary = activeJobs[0];
     actCard.style.display = 'block';
-    document.getElementById('queueActiveTitle').textContent = data.active.current_title || data.active.url || 'Descarga activa';
-    document.getElementById('queueActiveSpeed').textContent = data.active.speed || '';
-    const pct = data.active.percent || 0;
+    document.getElementById('queueActiveTitle').textContent = primary.current_title || primary.url || 'Descarga activa';
+    document.getElementById('queueActiveSpeed').textContent = primary.speed || '';
+    const pct = primary.percent || 0;
     document.getElementById('queueActiveBar').style.width = pct + '%';
-    const trimInfo = (data.active.start_time !== undefined && data.active.start_time !== null) 
-      ? ` | ✂️ ${formatSeconds(data.active.start_time)} - ${formatSeconds(data.active.end_time)}` 
+    const trimInfo = (primary.start_time !== undefined && primary.start_time !== null)
+      ? ` | ✂️ ${formatSeconds(primary.start_time)} - ${formatSeconds(primary.end_time)}`
       : '';
-    document.getElementById('queueActiveStatus').textContent = `Estado: ${data.active.status} (${pct}%) - ${data.active.quality || ''}${trimInfo}`;
+    document.getElementById('queueActiveStatus').textContent = `Estado: ${primary.status} (${pct}%) - ${primary.quality || ''}${trimInfo}`;
     const btnCancel = document.getElementById('btnCancelActiveJob');
-    btnCancel.onclick = () => cancelQueueItem(data.active.job_id);
+    btnCancel.onclick = () => cancelQueueItem(primary.job_id);
+
+    if (actExtraList) {
+      const extras = activeJobs.slice(1);
+      if (extras.length > 0) {
+        actExtraList.style.display = 'flex';
+        actExtraList.innerHTML = extras.map(aj => {
+          const apct = aj.percent || 0;
+          const atrim = (aj.start_time !== undefined && aj.start_time !== null)
+            ? ` | ✂️ ${formatSeconds(aj.start_time)} - ${formatSeconds(aj.end_time)}`
+            : '';
+          const safeTitle = (aj.current_title || aj.url || 'Descarga activa').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+          return `
+            <div style="background:rgba(14, 165, 233, 0.08); border:1px solid var(--accent-blue); border-radius:10px; padding:14px;">
+              <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+                <span style="font-size:0.75rem; font-weight:700; color:var(--accent-blue); display:flex; align-items:center; gap:6px;">
+                  <span class="badge-dot" style="background:var(--accent-blue);"></span> PROCESANDO EN PARALELO
+                </span>
+                <span style="font-size:0.8rem; font-family:monospace; color:#38bdf8; font-weight:600;">${aj.speed || ''}</span>
+              </div>
+              <div style="font-weight:700; font-size:0.95rem; margin-bottom:8px; word-break:break-word;">${safeTitle}</div>
+              <div class="bar-bg" style="margin-bottom:8px;"><div class="bar-fill" style="width:${apct}%;"></div></div>
+              <div style="display:flex; justify-content:space-between; align-items:center; font-size:0.8rem; color:var(--muted);">
+                <span>Estado: ${aj.status} (${apct}%) - ${aj.quality || ''}${atrim}</span>
+                <button class="btn btn-secondary btn-sm" style="color:var(--danger); padding:2px 8px; font-size:0.72rem;" onclick="cancelQueueItem('${aj.job_id}')">✕ Detener</button>
+              </div>
+            </div>
+          `;
+        }).join('');
+      } else {
+        actExtraList.style.display = 'none';
+        actExtraList.innerHTML = '';
+      }
+    }
   } else {
     actCard.style.display = 'none';
+    if (actExtraList) {
+      actExtraList.style.display = 'none';
+      actExtraList.innerHTML = '';
+    }
   }
 
   // Pending Queue

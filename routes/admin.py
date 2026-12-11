@@ -565,6 +565,14 @@ def admin_config():
             DISK_EMERGENCY_THRESHOLD_PERCENT = cfg["disk_emergency_threshold"]
         if "default_engine" in data:
             cfg["default_engine"] = str(data["default_engine"])
+        if "batch_concurrent_downloads" in data:
+            try:
+                val = int(data["batch_concurrent_downloads"])
+            except (TypeError, ValueError):
+                return jsonify({"error": "El número de descargas simultáneas por lote debe ser un número entero."}), 400
+            if val < 1 or val > 10:
+                return jsonify({"error": "Las descargas simultáneas por lote deben estar entre 1 y 10."}), 400
+            cfg["batch_concurrent_downloads"] = val
         save_config(cfg)
         return jsonify({"message": "Configuración guardada exitosamente", "config": cfg})
     return jsonify({"config": load_config()})

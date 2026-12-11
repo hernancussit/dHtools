@@ -3,6 +3,7 @@ import json
 import time
 import re
 import shutil
+import threading
 import urllib.parse
 import smtplib
 import subprocess
@@ -117,6 +118,7 @@ def load_config() -> dict:
         "cleanup_after_hours": CLEANUP_AFTER_HOURS,
         "disk_emergency_threshold": DISK_EMERGENCY_THRESHOLD_PERCENT,
         "default_engine": "ytdlp",
+        "batch_concurrent_downloads": 3,
         "smtp": {
             "enabled": False,
             "host": "",
@@ -177,6 +179,16 @@ def load_config() -> dict:
 def save_config(cfg: dict):
     with open(CONFIG_FILE, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=2, ensure_ascii=False)
+
+
+def get_batch_concurrent_limit() -> int:
+    """Retorna la cantidad máxima de descargas simultáneas permitidas para lotes (1..10, defecto 3)."""
+    try:
+        cfg = load_config()
+        val = int(cfg.get("batch_concurrent_downloads", 3))
+        return max(1, min(10, val))
+    except Exception:
+        return 3
 
 
 def get_download_proxy_config() -> dict:
@@ -575,59 +587,77 @@ def test_cloud_connection(service: str, config: dict) -> tuple[bool, str]:
     return False, "Servicio desconocido"
 
 
+DOWNLOADS_META_LOCK = threading.RLock()
+QUEUE_STATE_FILE_LOCK = threading.RLock()
+
+
 def load_downloads_meta() -> dict:
-    if os.path.exists(DOWNLOADS_META_FILE):
-        try:
-            with open(DOWNLOADS_META_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {}
+    with DOWNLOADS_META_LOCK:
+        if os.path.exists(DOWNLOADS_META_FILE):
+            try:
+                with open(DOWNLOADS_META_FILE, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception:
+                pass
+        return {}
 
 
 def save_downloads_meta(meta: dict):
-    try:
-        with open(DOWNLOADS_META_FILE, "w", encoding="utf-8") as f:
-            json.dump(meta, f, indent=2, ensure_ascii=False)
-    except Exception as e:
-        print(f"Error saving downloads meta: {e}")
+    with DOWNLOADS_META_LOCK:
+        tmp_path = f"{DOWNLOADS_META_FILE}.tmp"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(meta, f, indent=2, ensure_ascii=False)
+            os.replace(tmp_path, DOWNLOADS_META_FILE)
+        except Exception as e:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            print(f"Error saving downloads meta: {e}")
 
 
 def record_download_meta(job_id: str, filename: str, username: str, size_bytes: int, folder_name: str = None, group_id: str = None):
-    meta = load_downloads_meta()
-    meta[job_id] = {
-        "job_id": job_id,
-        "filename": filename,
-        "username": username or "admin",
-        "size_bytes": size_bytes,
-        "created_at": time.time(),
-        "folder_name": folder_name,
-        "group_id": group_id,
-    }
-    save_downloads_meta(meta)
-
-
-def delete_download_meta(job_id: str):
-    meta = load_downloads_meta()
-    if job_id in meta:
-        meta.pop(job_id, None)
+    with DOWNLOADS_META_LOCK:
+        meta = load_downloads_meta()
+        meta[job_id] = {
+            "job_id": job_id,
+            "filename": filename,
+            "username": username or "admin",
+            "size_bytes": size_bytes,
+            "created_at": time.time(),
+            "folder_name": folder_name,
+            "group_id": group_id,
+        }
         save_downloads_meta(meta)
 
 
+def delete_download_meta(job_id: str):
+    with DOWNLOADS_META_LOCK:
+        meta = load_downloads_meta()
+        if job_id in meta:
+            meta.pop(job_id, None)
+            save_downloads_meta(meta)
+
+
 def save_queue_state():
-    try:
-        with QUEUE_LOCK:
-            q_ids = list(QUEUE_LIST)
-        with JOBS_LOCK:
-            jobs_to_save = {
-                jid: {k: v for k, v in JOBS[jid].items() if k not in ("user_cloud_sync",)}
-                for jid in q_ids if jid in JOBS and JOBS[jid].get("status") in ("queued", "downloading")
-            }
-        state = {"queue": q_ids, "jobs": jobs_to_save}
-        with open(QUEUE_STATE_FILE, "w", encoding="utf-8") as f:
-            json.dump(state, f, indent=2, ensure_ascii=False)
-    except Exception:
-        pass
+    with QUEUE_STATE_FILE_LOCK:
+        try:
+            with QUEUE_LOCK:
+                q_ids = list(QUEUE_LIST)
+            with JOBS_LOCK:
+                jobs_to_save = {
+                    jid: {k: v for k, v in JOBS[jid].items() if k not in ("user_cloud_sync",)}
+                    for jid in q_ids if jid in JOBS and JOBS[jid].get("status") in ("queued", "downloading")
+                }
+            state = {"queue": q_ids, "jobs": jobs_to_save}
+            tmp_path = f"{QUEUE_STATE_FILE}.tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(state, f, indent=2, ensure_ascii=False)
+            os.replace(tmp_path, QUEUE_STATE_FILE)
+        except Exception:
+            pass
 
 
 def load_queue_state():

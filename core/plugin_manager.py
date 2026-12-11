@@ -515,21 +515,24 @@ class PluginManager:
         Si username es None, retorna la visión global de la cola.
         """
         try:
-            from core.state import JOBS, JOBS_LOCK, QUEUE_LIST, QUEUE_LOCK, ACTIVE_WORKER_JOB
+            from core.state import JOBS, JOBS_LOCK, QUEUE_LIST, QUEUE_LOCK, ACTIVE_WORKER_JOB, ACTIVE_WORKER_JOBS
 
             with QUEUE_LOCK:
                 q_ids = list(QUEUE_LIST)
+                active_ids = set(ACTIVE_WORKER_JOBS)
+                if ACTIVE_WORKER_JOB:
+                    active_ids.add(ACTIVE_WORKER_JOB)
 
             active_jobs = []
             queued_jobs = []
 
             with JOBS_LOCK:
-                # Tarea actualmente en descarga por el worker en segundo plano
-                if ACTIVE_WORKER_JOB and ACTIVE_WORKER_JOB in JOBS:
-                    j = JOBS[ACTIVE_WORKER_JOB]
-                    if not username or j.get("owner") == username:
+                # Tareas actualmente en descarga por los workers en segundo plano
+                for ajid in active_ids:
+                    j = JOBS.get(ajid)
+                    if j and (not username or j.get("owner") == username):
                         active_jobs.append({
-                            "job_id": ACTIVE_WORKER_JOB,
+                            "job_id": ajid,
                             "title": j.get("title") or j.get("video_title") or "Descarga en curso",
                             "status": j.get("status", "downloading"),
                             "percent": j.get("percent", 0),
@@ -542,7 +545,7 @@ class PluginManager:
 
                 # Tareas en espera en la cola
                 for jid in q_ids:
-                    if jid == ACTIVE_WORKER_JOB:
+                    if jid in active_ids:
                         continue
                     j = JOBS.get(jid)
                     if j and (not username or j.get("owner") == username):

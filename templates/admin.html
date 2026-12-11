@@ -1018,6 +1018,12 @@
                 <option value="cobalt">Cobalt</option>
               </select>
             </div>
+
+            <div class="form-group">
+              <label>Descargas Simultáneas por Lotes</label>
+              <input type="number" id="cfgBatchConcurrency" min="1" max="10" value="3">
+              <div style="font-size:0.75rem; color:var(--muted); margin-top:4px;">Cantidad de archivos procesados en paralelo durante descargas por lote (1 a 10, por defecto 3).</div>
+            </div>
           </div>
           <button type="submit" class="btn btn-primary" style="margin-top:8px;">💾 Guardar Configuración</button>
         </form>
@@ -2769,6 +2775,7 @@ async function loadConfigAndCookies() {
       document.getElementById('cfgCleanupHours').value = data.config.cleanup_after_hours || 24;
       document.getElementById('cfgDiskThreshold').value = data.config.disk_emergency_threshold || 85;
       document.getElementById('cfgDefaultEngine').value = data.config.default_engine || 'ytdlp';
+      document.getElementById('cfgBatchConcurrency').value = data.config.batch_concurrent_downloads || 3;
     }
   } catch (e) {
     console.error(e);
@@ -2814,7 +2821,8 @@ document.getElementById('formSettings').addEventListener('submit', async (e) => 
     default_theme: document.getElementById('cfgDefaultTheme').value,
     cleanup_after_hours: parseFloat(document.getElementById('cfgCleanupHours').value),
     disk_emergency_threshold: parseFloat(document.getElementById('cfgDiskThreshold').value),
-    default_engine: document.getElementById('cfgDefaultEngine').value
+    default_engine: document.getElementById('cfgDefaultEngine').value,
+    batch_concurrent_downloads: parseInt(document.getElementById('cfgBatchConcurrency').value, 10) || 3
   };
 
   try {
@@ -2824,6 +2832,9 @@ document.getElementById('formSettings').addEventListener('submit', async (e) => 
       body: JSON.stringify(payload)
     });
     const data = await res.json();
+    if (!res.ok || data.error) {
+      throw new Error(data.error || 'No se pudo guardar la configuración');
+    }
     showToast(data.message || 'Configuración guardada exitosamente.', 'success');
   } catch (e) {
     showToast('Error al guardar configuración: ' + e.message, 'error');

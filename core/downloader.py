@@ -16,14 +16,18 @@ from core.config import (
     CLEANUP_AFTER_HOURS, PLAYER_CLIENTS_ENV
 )
 import core.state
-from core.state import JOBS, JOBS_LOCK, BATCH_JOBS, BATCH_LOCK, QUEUE_LIST, QUEUE_LOCK, ACTIVE_WORKER_JOB
+from core.state import (
+    JOBS, JOBS_LOCK, BATCH_JOBS, BATCH_LOCK,
+    QUEUE_LIST, QUEUE_LOCK, ACTIVE_WORKER_JOB, ACTIVE_WORKER_JOBS
+)
 from core.utils import (
     cookies_opts, player_client_opts, format_speed,
     record_download_meta, save_queue_state,
     get_disk_status, format_bytes, safe_filename,
     is_audio_quality, normalize_audio_params, format_seconds,
     get_residential_proxy_config, get_download_proxy_config,
-    has_cobalt_youtube_cookies, has_cobalt_instagram_cookies
+    has_cobalt_youtube_cookies, has_cobalt_instagram_cookies,
+    get_batch_concurrent_limit
 )
 from core.plugin_manager import plugin_manager
 
@@ -1979,124 +1983,169 @@ def build_batch_zip(batch_id: str, force: bool = False):
         raise
 
 
-def background_queue_worker():
+def _sync_active_worker_job():
     global ACTIVE_WORKER_JOB
-    while True:
-        job_id = None
-        with QUEUE_LOCK:
-            current_queue = list(QUEUE_LIST)
+    first_active = next(iter(ACTIVE_WORKER_JOBS), None)
+    core.state.ACTIVE_WORKER_JOB = first_active
+    ACTIVE_WORKER_JOB = first_active
 
-        for jid in current_queue:
+
+def _execute_worker_job(job_id: str, job_copy: dict):
+    try:
+        engine = job_copy.get("engine", "auto")
+        url = job_copy.get("url")
+        quality = job_copy.get("quality", "best")
+        format_type = job_copy.get("format_type", "")
+        playlist_mode = job_copy.get("playlist", False)
+        total_count = job_copy.get("total_count", 0)
+        start_time = job_copy.get("start_time")
+        end_time = job_copy.get("end_time")
+        video_format = job_copy.get("video_format", "mp4")
+        quality, video_format = normalize_audio_params(quality, format_type, video_format)
+        subtitles = job_copy.get("subtitles", "none")
+        owner = job_copy.get("owner", "admin")
+
+        user_cloud_sync = job_copy.get("user_cloud_sync")
+        selected_indexes = job_copy.get("selected_indexes")
+        playlist_delivery = job_copy.get("playlist_delivery", "zip")
+        video_title = job_copy.get("video_title", "")
+        deezer_arl = job_copy.get("deezer_arl", "")
+        folder_name = job_copy.get("folder_name")
+        group_id = job_copy.get("group_id")
+
+        if engine in ("auto", "cascade"):
+            run_download_cascade(
+                job_id, url, quality, playlist_mode, total_count, start_time, end_time,
+                video_format, subtitles, owner, user_cloud_sync, selected_indexes,
+                playlist_delivery, video_title, deezer_arl, folder_name=folder_name, group_id=group_id
+            )
+        elif detect_platform(url) in ("Deezer", "Spotify") and not playlist_mode:
+            run_download_music(
+                job_id, url, quality, deezer_arl, None, owner, user_cloud_sync,
+                folder_name=folder_name, group_id=group_id
+            )
+        elif engine == "cobalt":
+            run_download_cobalt(
+                job_id, url, quality, video_title, owner, user_cloud_sync,
+                folder_name=folder_name, group_id=group_id, video_format=video_format
+            )
+        else:
+            run_download(
+                job_id, url, quality, playlist_mode, total_count, start_time, end_time,
+                video_format, subtitles, owner, user_cloud_sync, selected_indexes,
+                playlist_delivery, folder_name=folder_name, group_id=group_id
+            )
+    except Exception as e:
+        with JOBS_LOCK:
+            if job_id in JOBS and JOBS[job_id].get("status") != "cancelled":
+                JOBS[job_id]["status"] = "error"
+                JOBS[job_id]["error"] = str(e)
+                JOBS[job_id]["finished_at"] = time.time()
+    finally:
+        with QUEUE_LOCK:
+            if job_id in QUEUE_LIST:
+                QUEUE_LIST.remove(job_id)
+            ACTIVE_WORKER_JOBS.discard(job_id)
+            _sync_active_worker_job()
+        save_queue_state()
+        batch_id = job_copy.get("batch_id")
+        if batch_id:
+            try:
+                build_batch_zip(batch_id)
+            except Exception as bz_err:
+                print(f"[Batch ZIP Error] {bz_err}")
+
+
+def dispatch_pending_queue_jobs(runner=None) -> int:
+    """Despacha trabajos pendientes desde la cola respetando la concurrencia de lotes configurada."""
+    batch_limit = get_batch_concurrent_limit()
+    to_launch = []
+
+    with QUEUE_LOCK:
+        # 1. Limpieza de trabajos terminados, huérfanos o bloqueados por watchdog (> 20 min)
+        for jid in list(QUEUE_LIST):
             with JOBS_LOCK:
                 j = JOBS.get(jid)
                 status = j.get("status") if j else None
                 started_at = j.get("started_at", 0) if j else 0
-            if status == "queued":
-                job_id = jid
-                break
-            elif status in ("finished", "error", "cancelled", None):
-                with QUEUE_LOCK:
-                    if jid in QUEUE_LIST:
-                        QUEUE_LIST.remove(jid)
+            if status in ("finished", "error", "cancelled", None):
+                if jid in QUEUE_LIST:
+                    QUEUE_LIST.remove(jid)
+                ACTIVE_WORKER_JOBS.discard(jid)
             elif status == "downloading" and started_at > 0 and (time.time() - started_at > 1200):
-                # Watchdog: Auto-recover job stuck in downloading for > 20 minutes
                 with JOBS_LOCK:
                     if jid in JOBS:
                         JOBS[jid]["status"] = "error"
                         JOBS[jid]["error"] = "Tiempo de espera agotado: la descarga superó el límite de inactividad de 20 minutos."
                         JOBS[jid]["finished_at"] = time.time()
-                with QUEUE_LOCK:
-                    if jid in QUEUE_LIST:
-                        QUEUE_LIST.remove(jid)
+                if jid in QUEUE_LIST:
+                    QUEUE_LIST.remove(jid)
+                ACTIVE_WORKER_JOBS.discard(jid)
 
-        if not job_id:
-            core.state.ACTIVE_WORKER_JOB = None
-            ACTIVE_WORKER_JOB = None
-            time.sleep(1)
-            continue
+        for ajid in list(ACTIVE_WORKER_JOBS):
+            with JOBS_LOCK:
+                aj = JOBS.get(ajid)
+                ast = aj.get("status") if aj else None
+                astart = aj.get("started_at", 0) if aj else 0
+            if ast in ("finished", "error", "cancelled", None):
+                ACTIVE_WORKER_JOBS.discard(ajid)
+            elif ast == "downloading" and astart > 0 and (time.time() - astart > 1200):
+                with JOBS_LOCK:
+                    if ajid in JOBS:
+                        JOBS[ajid]["status"] = "error"
+                        JOBS[ajid]["error"] = "Tiempo de espera agotado: la descarga superó el límite de inactividad de 20 minutos."
+                        JOBS[ajid]["finished_at"] = time.time()
+                ACTIVE_WORKER_JOBS.discard(ajid)
 
-        core.state.ACTIVE_WORKER_JOB = job_id
-        ACTIVE_WORKER_JOB = job_id
-        job_copy = None
-        with JOBS_LOCK:
-            job = JOBS.get(job_id)
-            if job and job.get("status") != "cancelled":
+        _sync_active_worker_job()
+
+        # 2. Seleccionar próximos trabajos a iniciar
+        for jid in list(QUEUE_LIST):
+            if jid in ACTIVE_WORKER_JOBS:
+                continue
+
+            with JOBS_LOCK:
+                job = JOBS.get(jid)
+                if not job or job.get("status") != "queued":
+                    continue
+                is_batch = bool(job.get("batch_id"))
+                active_count = len(ACTIVE_WORKER_JOBS)
+                if is_batch:
+                    if active_count >= batch_limit:
+                        break
+                else:
+                    if active_count > 0:
+                        continue
+
                 job["status"] = "downloading"
                 job["started_at"] = time.time()
                 job_copy = dict(job)
 
-        if not job_copy:
-            with QUEUE_LOCK:
-                if job_id in QUEUE_LIST:
-                    QUEUE_LIST.remove(job_id)
-            core.state.ACTIVE_WORKER_JOB = None
-            ACTIVE_WORKER_JOB = None
-            continue
+            ACTIVE_WORKER_JOBS.add(jid)
+            _sync_active_worker_job()
+            to_launch.append((jid, job_copy))
 
+            if not is_batch:
+                break
+
+    if to_launch:
         save_queue_state()
-
-        try:
-            engine = job_copy.get("engine", "auto")
-            url = job_copy.get("url")
-            quality = job_copy.get("quality", "best")
-            format_type = job_copy.get("format_type", "")
-            playlist_mode = job_copy.get("playlist", False)
-            total_count = job_copy.get("total_count", 0)
-            start_time = job_copy.get("start_time")
-            end_time = job_copy.get("end_time")
-            video_format = job_copy.get("video_format", "mp4")
-            quality, video_format = normalize_audio_params(quality, format_type, video_format)
-            subtitles = job_copy.get("subtitles", "none")
-            owner = job_copy.get("owner", "admin")
-
-            user_cloud_sync = job_copy.get("user_cloud_sync")
-            selected_indexes = job_copy.get("selected_indexes")
-            playlist_delivery = job_copy.get("playlist_delivery", "zip")
-            video_title = job_copy.get("video_title", "")
-            deezer_arl = job_copy.get("deezer_arl", "")
-            folder_name = job_copy.get("folder_name")
-            group_id = job_copy.get("group_id")
-
-
-            if engine in ("auto", "cascade"):
-                run_download_cascade(
-                    job_id, url, quality, playlist_mode, total_count, start_time, end_time,
-                    video_format, subtitles, owner, user_cloud_sync, selected_indexes,
-                    playlist_delivery, video_title, deezer_arl, folder_name=folder_name, group_id=group_id
-                )
-            elif detect_platform(url) in ("Deezer", "Spotify") and not playlist_mode:
-                run_download_music(
-                    job_id, url, quality, deezer_arl, None, owner, user_cloud_sync,
-                    folder_name=folder_name, group_id=group_id
-                )
-            elif engine == "cobalt":
-                run_download_cobalt(
-                    job_id, url, quality, video_title, owner, user_cloud_sync,
-                    folder_name=folder_name, group_id=group_id, video_format=video_format
-                )
+        for jid, job_copy in to_launch:
+            if runner:
+                runner(jid, job_copy)
             else:
-                run_download(
-                    job_id, url, quality, playlist_mode, total_count, start_time, end_time,
-                    video_format, subtitles, owner, user_cloud_sync, selected_indexes,
-                    playlist_delivery, folder_name=folder_name, group_id=group_id
-                )
-        except Exception as e:
-            with JOBS_LOCK:
-                if job_id in JOBS and JOBS[job_id].get("status") != "cancelled":
-                    JOBS[job_id]["status"] = "error"
-                    JOBS[job_id]["error"] = str(e)
-                    JOBS[job_id]["finished_at"] = time.time()
-        finally:
+                threading.Thread(target=_execute_worker_job, args=(jid, job_copy), daemon=True).start()
 
-            with QUEUE_LOCK:
-                if job_id in QUEUE_LIST:
-                    QUEUE_LIST.remove(job_id)
-            core.state.ACTIVE_WORKER_JOB = None
-            ACTIVE_WORKER_JOB = None
-            save_queue_state()
-            batch_id = job_copy.get("batch_id")
-            if batch_id:
-                try:
-                    build_batch_zip(batch_id)
-                except Exception as bz_err:
-                    print(f"[Batch ZIP Error] {bz_err}")
+    return len(to_launch)
+
+
+def background_queue_worker():
+    while True:
+        try:
+            launched = dispatch_pending_queue_jobs()
+            if launched == 0:
+                time.sleep(0.5)
+            else:
+                time.sleep(0.1)
+        except Exception:
+            time.sleep(1)

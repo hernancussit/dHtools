@@ -12,6 +12,7 @@ BATCH_LOCK = threading.RLock()
 QUEUE_LIST = []
 QUEUE_LOCK = threading.RLock()
 ACTIVE_WORKER_JOB = None
+ACTIVE_WORKER_JOBS = set()
 
 # Active Sessions Tracking & Auditing
 ACTIVE_SESSIONS = {}
