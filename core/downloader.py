@@ -326,21 +326,27 @@ def format_friendly_error(err_str: str) -> str:
     return err
 
 
+class _PlaylistClientRetry(Exception):
+    """Señala internamente que el cliente actual falló en serie al iniciar una playlist y debe rotarse."""
+
+
 def extract_with_fallback(url, ydl_opts_base, download, job_id: str = None, proxy_url: str = None):
     """Prueba combinaciones de clientes y credenciales en orden optimizado:
-    Para YouTube:
-    1) Clientes primarios (web, mweb, web_embedded) con cookies si existen.
-    2) Clientes primarios sin cookies con POT provider y Deno JS challenge.
-    3) yt-dlp default con cookies.
-    4) yt-dlp default sin cookies.
-    5) tv_downgraded, tv.
-    Para URLs explícitas de YouTube Music (music.youtube.com):
-    Usa web_music prioritariamente.
+    Para YouTube y playlists de YouTube / YouTube Music:
+    1) default (PO Token + Deno + clientes adaptativos de yt-dlp) sin cookies, luego con cookies.
+    2) Para pistas individuales de music.youtube.com, web_music + web + mweb como respaldo temprano.
+    3) web, mweb, web_embedded.
+    4) tv_downgraded, tv.
     Para otras plataformas:
     Usa cookies de inmediato si están configuradas.
     """
     is_yt = detect_platform(url) == "YouTube"
     has_cookies = bool(os.path.isfile(COOKIES_FILE) and os.path.getsize(COOKIES_FILE) > 0)
+
+    def _add_pair(lst, clients):
+        lst.append((clients, False))
+        if has_cookies:
+            lst.append((clients, True))
 
     candidates = []
     if is_yt:
@@ -349,31 +355,26 @@ def extract_with_fallback(url, ydl_opts_base, download, job_id: str = None, prox
             "playlist?list=" in url.lower()
             or "&list=" in url.lower()
             or "list=" in url.lower()
+            or "/browse/vl" in url.lower()
             or (ydl_opts_base.get("noplaylist") is False)
         )
 
-        if is_music_url:
-            primary_clients = ["web_music", "web", "mweb"]
-        elif PLAYER_CLIENTS_ENV and PLAYER_CLIENTS_ENV != "default":
-            primary_clients = [c.strip() for c in PLAYER_CLIENTS_ENV.split(",") if c.strip()]
+        if PLAYER_CLIENTS_ENV and PLAYER_CLIENTS_ENV != "default":
+            env_clients = [c.strip() for c in PLAYER_CLIENTS_ENV.split(",") if c.strip()]
+            _add_pair(candidates, env_clients)
+            _add_pair(candidates, ["default"])
         else:
-            primary_clients = ["web", "mweb", "web_embedded"]
+            # yt-dlp's adaptive default (android_vr/tv/web+POT) prevents SABR and web_music PO-Token stalls on playlists
+            _add_pair(candidates, ["default"])
+            if is_music_url and not is_playlist:
+                _add_pair(candidates, ["web_music", "web", "mweb"])
+            _add_pair(candidates, ["web", "mweb", "web_embedded"])
 
-        if has_cookies:
-            candidates.append((primary_clients, True))
-        candidates.append((primary_clients, False))
-        if has_cookies:
-            candidates.append((["default"], True))
-        candidates.append((["default"], False))
-        if has_cookies:
-            candidates.append((["tv_downgraded", "tv"], True))
-        candidates.append((["tv_downgraded", "tv"], False))
+        _add_pair(candidates, ["tv_downgraded", "tv"])
 
         # Only consider web_music for non-playlist, non-music URLs as a late fallback
         if not is_playlist and not is_music_url:
-            if has_cookies:
-                candidates.append((["web_music", "web"], True))
-            candidates.append((["web_music", "web"], False))
+            _add_pair(candidates, ["web_music", "web"])
     else:
         candidates.append((["default"], has_cookies))
 
@@ -407,6 +408,10 @@ def extract_with_fallback(url, ydl_opts_base, download, job_id: str = None, prox
             opts["fragment_retries"] = 5
         if "extractor_retries" not in opts:
             opts["extractor_retries"] = 3
+
+        logger_obj = opts.get("logger")
+        if logger_obj and hasattr(logger_obj, "reset_for_next_candidate"):
+            logger_obj.reset_for_next_candidate()
 
         if proxy_url:
             opts["proxy"] = proxy_url
@@ -442,6 +447,13 @@ def extract_with_fallback(url, ydl_opts_base, download, job_id: str = None, prox
                 return res
         except (yt_dlp.utils.DownloadCancelled, yt_dlp.utils.MaxDownloadsReached):
             return None
+        except _PlaylistClientRetry as re_err:
+            last_exc = yt_dlp.utils.DownloadError(str(re_err))
+            if job_id:
+                with JOBS_LOCK:
+                    if JOBS.get(job_id, {}).get("status") == "cancelled":
+                        return None
+            continue
         except yt_dlp.utils.DownloadError as e:
             last_exc = e
             if job_id:
@@ -506,6 +518,11 @@ def extract_with_fallback(url, ydl_opts_base, download, job_id: str = None, prox
 
 def normalize_url(url: str) -> str:
     url = url.strip()
+    # Normalize YouTube Music browse playlist URLs (browse/VL...) to standard playlist URL
+    ytm_browse_vl = re.match(r"^https?://music\.youtube\.com/browse/VL([a-zA-Z0-9_-]+)", url)
+    if ytm_browse_vl:
+        list_id = ytm_browse_vl.group(1)
+        return f"https://www.youtube.com/playlist?list={list_id}"
     # Normalize YouTube Shorts to standard watch URL for maximum compatibility
     shorts_match = re.match(r"^https?://(?:www\.)?youtube\.com/shorts/([a-zA-Z0-9_-]+)", url)
     if shorts_match:
@@ -594,7 +611,7 @@ def strip_playlist_from_url(url: str) -> str:
 def is_pure_playlist_url(url: str) -> bool:
     """Returns True ONLY if the URL represents a playlist/album without an individual track/video id."""
     url_l = (url or "").lower()
-    if "youtube.com/playlist" in url_l and "watch?v=" not in url_l:
+    if ("youtube.com/playlist" in url_l or "youtube.com/browse/vl" in url_l) and "watch?v=" not in url_l:
         return True
     if ("spotify.com/playlist" in url_l or "spotify.com/album" in url_l) and "/track/" not in url_l:
         return True
@@ -1082,6 +1099,7 @@ def append_job_log(job_id: str, message: str):
     with JOBS_LOCK:
         job = JOBS.get(job_id)
         if job:
+            job["last_progress_at"] = time.time()
             if "logs" not in job:
                 job["logs"] = []
             job["logs"].append({"time": time.strftime("%H:%M:%S"), "text": message})
@@ -1325,9 +1343,49 @@ def run_download_cobalt(job_id: str, url: str, quality: str, video_title: str = 
 
 class YtDlpJobLogger:
     """Captura advertencias y errores por elemento de yt-dlp durante la descarga."""
-    def __init__(self, job_id: str):
+    _CLIENT_ROTATION_KEYWORDS = (
+        "requested format is not available",
+        "po token",
+        "sabr",
+        "page needs to be reloaded",
+        "sign in",
+        "not a bot",
+        "http error 403",
+        "unable to extract",
+    )
+    _LOGGABLE_KEYWORDS = (
+        "unavailable", "private", "not available", "restricted", "blocked",
+        "deleted", "requiere", "denied", "requested format", "sign in",
+        "not a bot", "403", "429", "po token", "sabr", "reload",
+        "unable to extract", "http error", "timed out"
+    )
+
+    def __init__(self, job_id: str, job_dir: str = None, is_playlist: bool = False):
         self.job_id = job_id
+        self.job_dir = job_dir
+        self.is_playlist = is_playlist
         self._logged_messages = set()
+        self.consecutive_errors = 0
+        self.client_errors = 0
+        self._aborted = False
+
+    def reset_errors(self):
+        self.consecutive_errors = 0
+        self.client_errors = 0
+
+    def reset_for_next_candidate(self):
+        self.consecutive_errors = 0
+        self.client_errors = 0
+        self._aborted = False
+        self._logged_messages.clear()
+
+    def _has_produced_files(self) -> bool:
+        if not self.job_dir or not os.path.isdir(self.job_dir):
+            return False
+        return any(
+            not f.endswith(".part") and not f.endswith(".ytdl")
+            for f in os.listdir(self.job_dir)
+        )
 
     def debug(self, msg):
         pass
@@ -1339,19 +1397,32 @@ class YtDlpJobLogger:
         pass
 
     def error(self, msg):
+        if self._aborted:
+            raise _PlaylistClientRetry("Cliente actual cancelado en serie; rotando cliente...")
+
         msg_str = str(msg).strip()
         if not msg_str:
             return
-        if msg_str in self._logged_messages:
-            return
-        self._logged_messages.add(msg_str)
-        if len(self._logged_messages) > 100:
-            self._logged_messages.clear()
 
         clean = msg_str.replace("ERROR: ", "").strip()
         first_line = clean.splitlines()[0] if clean else ""
-        if any(w in first_line.lower() for w in ("unavailable", "private", "not available", "restricted", "blocked", "deleted", "requiere", "denied")):
-            append_job_log(self.job_id, f"[!] Aviso en elemento: {first_line}")
+        low = first_line.lower()
+
+        if msg_str not in self._logged_messages:
+            self._logged_messages.add(msg_str)
+            if len(self._logged_messages) > 100:
+                self._logged_messages.clear()
+            if any(w in low for w in self._LOGGABLE_KEYWORDS):
+                append_job_log(self.job_id, f"[!] Aviso en elemento: {first_line}")
+
+        if self.is_playlist and not self._has_produced_files():
+            self.consecutive_errors += 1
+            if any(k in low for k in self._CLIENT_ROTATION_KEYWORDS):
+                self.client_errors += 1
+            if self.client_errors >= 2 or self.consecutive_errors >= 5:
+                self._aborted = True
+                append_job_log(self.job_id, "[*] Cliente actual falló en múltiples elementos iniciales de la playlist; rotando automáticamente...")
+                raise _PlaylistClientRetry(first_line or "Fallo múltiple en elementos de la playlist")
 
 
 def run_download(job_id: str, url: str, quality: str, playlist_mode: bool, total_count: int = 0,
@@ -1365,9 +1436,11 @@ def run_download(job_id: str, url: str, quality: str, playlist_mode: bool, total
 
     completed_ids = set()
     started_ids = set()
+    prepared_ids = set()
     last_log_milestone = [-1]
     last_log_time = [0.0]
     first_chunk_logged = [False]
+    job_logger = YtDlpJobLogger(job_id, job_dir=job_dir, is_playlist=bool(playlist_mode))
 
     def check_cancelled():
         with JOBS_LOCK:
@@ -1377,14 +1450,45 @@ def run_download(job_id: str, url: str, quality: str, playlist_mode: bool, total
 
     def match_filter_cancel(info_dict, *args, **kwargs):
         check_cancelled()
+        if info_dict:
+            with JOBS_LOCK:
+                job = JOBS.get(job_id)
+                if job:
+                    job["last_progress_at"] = time.time()
+                    pl_idx = info_dict.get("playlist_index")
+                    pl_cnt = info_dict.get("playlist_count") or total_count
+                    vid_id = info_dict.get("id") or info_dict.get("display_id")
+                    vtitle = info_dict.get("title") or ""
+                    if pl_cnt:
+                        job["total_count"] = pl_cnt
+                    if pl_idx:
+                        job["current_index"] = pl_idx
+                    if vtitle:
+                        job["current_title"] = vtitle
+                    if playlist_mode and vid_id and vid_id not in prepared_ids:
+                        prepared_ids.add(vid_id)
+                        c_num = pl_idx or len(prepared_ids)
+                        t_num = pl_cnt or total_count or "?"
+                        t_disp = f"'{vtitle}'" if vtitle else f"ID: {vid_id}"
+                        if "logs" not in job:
+                            job["logs"] = []
+                        job["logs"].append({
+                            "time": time.strftime("%H:%M:%S"),
+                            "text": f"[*] [Playlist {c_num}/{t_num}] Preparando pista: {t_disp}..."
+                        })
+                        if len(job["logs"]) > 150:
+                            job["logs"] = job["logs"][-150:]
         return None
 
     def hook(d):
         check_cancelled()
+        if d.get("status") in ("downloading", "finished"):
+            job_logger.reset_errors()
         with JOBS_LOCK:
             job = JOBS.get(job_id)
             if not job:
                 return
+            job["last_progress_at"] = time.time()
 
             info = d.get("info_dict") or {}
             playlist_index = info.get("playlist_index")
@@ -1498,7 +1602,7 @@ def run_download(job_id: str, url: str, quality: str, playlist_mode: bool, total
             "match_filter": match_filter_cancel,
             "quiet": True,
             "no_warnings": True,
-            "logger": YtDlpJobLogger(job_id),
+            "logger": job_logger,
             "noplaylist": (not playlist_mode) if not is_ig else False,
             "ignoreerrors": bool(playlist_mode or is_ig),
             "socket_timeout": 15,
@@ -1511,6 +1615,8 @@ def run_download(job_id: str, url: str, quality: str, playlist_mode: bool, total
 
         if selected_indexes and len(selected_indexes) > 0:
             ydl_opts["playlist_items"] = ",".join(str(i) for i in selected_indexes)
+        elif playlist_mode:
+            ydl_opts["playlistend"] = 300
 
         if is_audio_quality(quality):
             bitrate_map = {
@@ -2067,12 +2173,12 @@ def dispatch_pending_queue_jobs(runner=None) -> int:
             with JOBS_LOCK:
                 j = JOBS.get(jid)
                 status = j.get("status") if j else None
-                started_at = j.get("started_at", 0) if j else 0
+                last_act = (j.get("last_progress_at") or j.get("started_at", 0)) if j else 0
             if status in ("finished", "error", "cancelled", None):
                 if jid in QUEUE_LIST:
                     QUEUE_LIST.remove(jid)
                 ACTIVE_WORKER_JOBS.discard(jid)
-            elif status == "downloading" and started_at > 0 and (time.time() - started_at > 1200):
+            elif status == "downloading" and last_act > 0 and (time.time() - last_act > 1200):
                 with JOBS_LOCK:
                     if jid in JOBS:
                         JOBS[jid]["status"] = "error"
@@ -2086,10 +2192,10 @@ def dispatch_pending_queue_jobs(runner=None) -> int:
             with JOBS_LOCK:
                 aj = JOBS.get(ajid)
                 ast = aj.get("status") if aj else None
-                astart = aj.get("started_at", 0) if aj else 0
+                alast = (aj.get("last_progress_at") or aj.get("started_at", 0)) if aj else 0
             if ast in ("finished", "error", "cancelled", None):
                 ACTIVE_WORKER_JOBS.discard(ajid)
-            elif ast == "downloading" and astart > 0 and (time.time() - astart > 1200):
+            elif ast == "downloading" and alast > 0 and (time.time() - alast > 1200):
                 with JOBS_LOCK:
                     if ajid in JOBS:
                         JOBS[ajid]["status"] = "error"

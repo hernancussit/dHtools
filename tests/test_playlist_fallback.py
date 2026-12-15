@@ -56,20 +56,65 @@ class TestPlaylistFallback(unittest.TestCase):
             self.assertNotIn("web_music", player_clients)
 
     def test_music_url_uses_web_music_primary(self):
-        """Verifica que URLs explícitas de music.youtube.com sí tengan web_music como primario."""
-        url = "https://music.youtube.com/playlist?list=PL12345"
-        ydl_opts_base = {"quiet": True}
+        """Verifica que playlists de music.youtube.com NO fuercen web_music como primario, y tracks individuales sí lo incluyan como respaldo."""
+        pl_url = "https://music.youtube.com/playlist?list=PL12345"
+        ydl_opts_base = {"quiet": True, "noplaylist": False}
 
         with patch("yt_dlp.YoutubeDL") as mock_ydl_cls:
             mock_instance = MagicMock()
             mock_ydl_cls.return_value.__enter__.return_value = mock_instance
             mock_instance.extract_info.return_value = {"id": "music_pl"}
 
-            extract_with_fallback(url, ydl_opts_base, download=False, job_id=self.job_id)
+            extract_with_fallback(pl_url, ydl_opts_base, download=False, job_id=self.job_id)
 
             call_opts = mock_ydl_cls.call_args[0][0]
             player_clients = call_opts.get("extractor_args", {}).get("youtube", {}).get("player_client", [])
-            self.assertIn("web_music", player_clients)
+            self.assertNotIn("web_music", player_clients)
+
+        # Track individual de music.youtube.com: default primero, luego web_music si falla default
+        track_url = "https://music.youtube.com/watch?v=fOT0BUpITw8"
+        seen_clients = []
+
+        def track_side_effect(u, download=False):
+            if "web_music" not in (seen_clients[-1] if seen_clients else []):
+                import yt_dlp
+                raise yt_dlp.utils.DownloadError("default client failed")
+            return {"id": "fOT0BUpITw8"}
+
+        with patch("yt_dlp.YoutubeDL") as mock_ydl_cls:
+            def capture_ydl(opts):
+                seen_clients.append(opts.get("extractor_args", {}).get("youtube", {}).get("player_client", []))
+                m = MagicMock()
+                m.__enter__.return_value = m
+                m.extract_info.side_effect = track_side_effect
+                return m
+
+            mock_ydl_cls.side_effect = capture_ydl
+            extract_with_fallback(track_url, {"quiet": True}, download=False, job_id=self.job_id)
+            self.assertEqual(seen_clients[0], [])
+            self.assertTrue(any("web_music" in c for c in seen_clients))
+
+    def test_music_browse_vl_normalization_and_fast_abort(self):
+        """Verifica normalización de browse/VL y rotación rápida ante errores repetidos de cliente en playlist."""
+        from core.downloader import normalize_url, is_pure_playlist_url, _PlaylistClientRetry
+
+        raw_browse = "https://music.youtube.com/browse/VLPLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI"
+        self.assertTrue(is_pure_playlist_url(raw_browse))
+        self.assertEqual(
+            normalize_url(raw_browse),
+            "https://www.youtube.com/playlist?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI"
+        )
+
+        # Fast-fail circuit breaker en YtDlpJobLogger
+        job_dir = os.path.join(DOWNLOAD_DIR, self.job_id)
+        os.makedirs(job_dir, exist_ok=True)
+        try:
+            logger = YtDlpJobLogger(self.job_id, job_dir=job_dir, is_playlist=True)
+            logger.error("ERROR: [youtube] id1: Requested format is not available.")
+            with self.assertRaises(_PlaylistClientRetry):
+                logger.error("ERROR: [youtube] id2: Requested format is not available.")
+        finally:
+            shutil.rmtree(job_dir, ignore_errors=True)
 
     def test_fallback_advances_when_zero_files_produced(self):
         """Verifica que si extract_info retorna dict pero no produce archivos en job_dir, avanza al siguiente candidato."""
